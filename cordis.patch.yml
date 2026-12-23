@@ -1,0 +1,5 @@
+- insert:
+    - id: apixd-checkin
+      name: dsh-apixd-checkin
+      config:
+        dataDir: D:/DSH/home/apixd-checkin

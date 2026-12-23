@@ -1,0 +1,13 @@
+node_modules/
+
+# Local runtime credentials and sign-in state — never commit
+state.json
+accounts.json
+accounts/
+login-browser/
+.env
+*.log
+*.pem
+
+# Locally packed install artifact; distributed through GitHub Releases
+*.tgz
