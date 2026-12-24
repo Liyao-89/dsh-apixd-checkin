@@ -807,3 +807,238 @@ test('exportCookie returns only the requested account credential and requires a 
   assert.equal(m.exportCookie(alice).ok, false)
   m.destroy()
 })
+
+// ---- v2.3: stable identity (uid from rewards / bootstrap), duplicate folding, in-place re-login ----
+
+function uidFetch() {
+  const users = {
+    'sid=u1': { uid: 80, email: 'one@example.com', username: 'userone', nickname: '一号' },
+    'sid=u2': { uid: 81, email: 'two@example.com', username: 'usertwo', nickname: '二号' },
+    'sid=u4': { uid: 80, email: 'one@example.com', username: 'userone', nickname: '一号' },
+  }
+  return mockFetch((i, url, init) => {
+    const cookie = init.headers.Cookie || ''
+    const u = users[cookie]
+    if (!u) return fail(401, 'EXPIRED')
+    if (url.includes('/bootstrap?auth=1')) return ok({ member: { id: u.uid, email: u.email, username: u.username, nickname: u.nickname, status: 'active' }, site: {}, features: {}, fx: 7 })
+    if (url.endsWith('/profile')) return ok({ nickname: u.nickname, rank_public: false }) // no id/email here, like the real site
+    if (url.endsWith('/rewards')) return ok({ uid: u.uid, balance: 1, group91: { active: true, remaining: 2.5 }, streak: { checked_today: true, current: 2, longest: 3, today_amount: 0.6, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75] } })
+    return fail(404, 'NOT_FOUND')
+  })
+}
+
+test('login identity uses bootstrap member id (uid), so the same account is refreshed instead of duplicated', async () => {
+  const provider = fakeLoginProvider()
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl: uidFetch(), loginProvider: provider, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  await m.startLogin()
+  await tick()
+  provider.handles[0].state.cookie = 'sid=u1'
+  await m.pollLogin()
+  let pub = m.publicState()
+  assert.equal(pub.accountCount, 1)
+  assert.equal(pub.accounts[0].uid, '80')
+  assert.equal(pub.accounts[0].identity.uid, '80')
+  assert.equal(pub.accounts[0].label, 'one@example.com')
+  assert.equal(provider.handles[0].isClosed(), true)
+  quiet(m)
+  await m.startLogin()
+  await tick()
+  provider.handles[1].state.cookie = 'sid=u4' // same account, new cookie
+  await m.pollLogin()
+  pub = m.publicState()
+  assert.equal(pub.accountCount, 1, 'same uid must not create a second slot')
+  assert.equal(pub.login.lastResult.ok, true)
+  assert.match(pub.login.lastResult.message, /已更新账号/)
+  assert.equal(m.services.get(pub.accounts[0].id).state.cookie, 'sid=u4')
+  quiet(m)
+  await m.startLogin()
+  await tick()
+  provider.handles[2].state.cookie = 'sid=u2' // different account
+  await m.pollLogin()
+  pub = m.publicState()
+  assert.equal(pub.accountCount, 2)
+  assert.equal(pub.accounts[1].uid, '81')
+  assert.equal(pub.login.lastResult.ok, true)
+  quiet(m)
+  m.destroy()
+})
+
+test('older slots with empty identity are matched by the uid returned from rewards', async () => {
+  const fetchImpl = uidFetch()
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: fakeLoginProvider(), now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=u1' })
+  quiet(m)
+  const first = m.publicState().activeAccountId
+  // Simulate a slot saved by an older build: identity empty, snapshot without uid.
+  const metaA = m.index.accounts.find((a) => a.id === first)
+  metaA.identity = {}
+  metaA.label = 'apixd 账号 1'
+  const svcA = m.services.get(first)
+  svcA.state.snapshot = { ...svcA.state.snapshot, uid: '' }
+  svcA.persist()
+  // Second slot, same account, also empty identity (like the user's duplicate #4).
+  const second = m.addManualAccount('sid=u4')
+  quiet(m)
+  m.index.accounts.find((a) => a.id === second).identity = {}
+  m.index.accounts.find((a) => a.id === second).label = 'apixd 账号 4'
+  m.persistIndex()
+  m.services.get(second).state.cookieUpdatedAt = 1000 + BEIJING_0005
+  m.services.get(first).state.cookieUpdatedAt = 500
+  assert.equal(m.publicState().accountCount, 2)
+  const state = await m.reconcileIdentities()
+  assert.equal(state.accountCount, 1, 'duplicate uid entries must be folded')
+  assert.equal(state.activeAccountId, first, 'the original slot keeps its position')
+  assert.equal(state.accounts[0].label, 'apixd 账号 1', 'custom/original label preserved')
+  assert.equal(state.accounts[0].uid, '80')
+  assert.equal(m.services.get(first).state.cookie, 'sid=u4', 'the survivor keeps the fresher cookie')
+  assert.equal(m.services.has(second), false)
+  m.destroy()
+})
+
+test('re-login (重新登录) refreshes an expired slot in place and keeps position, switch, schedule, API key and logs', async () => {
+  let clock = BEIJING_0005
+  const provider = fakeLoginProvider()
+  let posts = 0
+  const inner = uidFetch()
+  const fetchImpl = async (url, init) => {
+    if (init.method === 'POST') { posts += 1; return ok({ streak_day: 2, reward_amount: 0.6, granted_streak_draw: false, snapshot: { uid: 80, streak: { checked_today: true, current: 2 } } }) }
+    return inner(url, init)
+  }
+  const dir = tempDir()
+  const m = new AccountManager({ dataDir: dir, fetchImpl, loginProvider: provider, now: () => clock, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=u1' })
+  quiet(m)
+  const first = m.publicState().activeAccountId
+  // Give account 1 its captured identity (as after any successful recognition).
+  m.index.accounts.find((a) => a.id === first).identity = { uid: '80', email: 'one@example.com' }
+  m.persistIndex()
+  m.addManualAccount('sid=u2')
+  quiet(m)
+  const second = m.publicState().activeAccountId
+  // Account 1 becomes expired, disabled, custom schedule, has an API key and some history.
+  const svc = m.services.get(first)
+  svc.state.cookie = 'sid=expired'
+  svc.state.enabled = false
+  svc.state.scheduleTime = '08:30'
+  svc.state.apiKey = 'sk-local-model-key'
+  svc.state.logs = [{ at: 1, level: 'info', text: '旧记录' }]
+  svc.state.lastError = { at: 2, code: 'EXPIRED', kind: 'auth', message: '登录状态已失效' }
+  svc.persist()
+  m.index.activeAccountId = second // make account 2 current so we can check re-login selects the target
+  m.persistIndex()
+  let pub = m.publicState()
+  assert.equal(pub.accountCount, 2)
+  assert.equal(pub.accounts[0].lastError.kind, 'auth')
+  assert.equal(pub.accounts[1].lastError, null)
+
+  // Click 重新登录 on account 1.
+  const started = await m.startLogin({ accountId: first })
+  assert.equal(started.ok, true)
+  await tick()
+  pub = m.publicState()
+  assert.equal(pub.login.pending, true)
+  assert.equal(pub.login.mode, 'relogin')
+  assert.equal(pub.login.targetId, first)
+  // Still on the sign-in page: pending stays, nothing changes.
+  await m.pollLogin()
+  assert.equal(m.publicState().accountCount, 2)
+  assert.equal(m.publicState().login.pending, true)
+  // Logged in as the wrong account (u2): must be rejected and account 1 stays expired, account 2 untouched.
+  provider.handles[0].state.cookie = 'sid=u2'
+  await m.pollLogin()
+  pub = m.publicState()
+  assert.equal(pub.login.pending, true)
+  assert.match(pub.login.error, /不一致/)
+  assert.equal(m.services.get(first).state.cookie, 'sid=expired')
+  assert.equal(m.services.get(second).state.cookie, 'sid=u2')
+  // Now the user logs in with account 1's own credentials.
+  provider.handles[0].state.cookie = 'sid=u1'
+  m.login.nextTryAt = 0
+  await m.pollLogin()
+  pub = m.publicState()
+  assert.equal(pub.login.pending, false)
+  assert.equal(pub.login.lastResult.ok, true)
+  assert.match(pub.login.lastResult.message, /重新登录成功/)
+  assert.equal(provider.handles[0].isClosed(), true)
+  assert.equal(pub.accountCount, 2, 're-login never creates a new slot')
+  assert.equal(pub.accounts[0].id, first, 'position kept')
+  assert.equal(pub.activeAccountId, first, 're-logged account becomes current')
+  assert.equal(svc.state.cookie, 'sid=u1')
+  assert.equal(svc.state.enabled, false, 'switch state kept')
+  assert.equal(svc.state.scheduleTime, '08:30')
+  assert.equal(svc.state.apiKey, 'sk-local-model-key', 'API key kept')
+  assert.ok(svc.state.logs.some((l) => l.text === '旧记录'), 'history kept')
+  assert.equal(svc.state.lastError, null, 'expired error cleared')
+  assert.equal(pub.accounts[0].lastError, null)
+  await svc.refreshStatus()
+  pub = m.publicState()
+  assert.equal(pub.accounts[0].lastError, null, 'account works again after re-login')
+  assert.equal(pub.accounts[0].points, 2500)
+  assert.equal(posts, 0, 're-linking does not re-submit a check-in')
+  quiet(m)
+  m.destroy()
+})
+
+test('re-login folds a duplicate slot of the same uid into one instead of leaving two', async () => {
+  const provider = fakeLoginProvider()
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl: uidFetch(), loginProvider: provider, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=u1' })
+  quiet(m)
+  const first = m.publicState().activeAccountId
+  m.addManualAccount('sid=u2')
+  quiet(m)
+  const second = m.publicState().activeAccountId
+  // Give account 2 the identity of u1 in its identity record (simulating a duplicate of account 1).
+  m.index.accounts.find((a) => a.id === second).identity = { uid: '80', email: 'one@example.com' }
+  m.index.accounts.find((a) => a.id === second).label = 'apixd 账号 4'
+  m.persistIndex()
+  m.services.get(second).state.cookieUpdatedAt = 1000 + BEIJING_0005
+  m.services.get(first).state.cookieUpdatedAt = 500
+  m.index.activeAccountId = second
+  m.persistIndex()
+  // The user clicks 重新登录 on 「apixd 账号 1」 (the original slot) and logs in again.
+  await m.startLogin({ accountId: first })
+  await tick()
+  provider.handles[0].state.cookie = 'sid=u4'
+  await m.pollLogin()
+  const pub = m.publicState()
+  assert.equal(pub.accountCount, 1, 'duplicate of the same uid must be folded')
+  assert.equal(pub.login.pending, false)
+  assert.equal(pub.login.lastResult.ok, true)
+  assert.equal(pub.accounts[0].id, first, 'the slot the user re-logged in survives')
+  assert.equal(m.services.get(first).state.cookie, 'sid=u4')
+  assert.equal(m.services.get(first).state.enabled, true, 'switch state kept from the surviving slot')
+  assert.equal(m.index.accounts[0].identity.uid, '80')
+  quiet(m)
+  m.destroy()
+})
+
+test('re-login rejects an unknown or removed target without opening a window', async () => {
+  const provider = fakeLoginProvider()
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl: uidFetch(), loginProvider: provider, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  const r = await m.startLogin({ accountId: 'does-not-exist' })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /不存在/)
+  assert.equal(provider.handles.length, 0)
+  m.destroy()
+})
+
+test('reconcileIdentities leaves expired slots untouched and merges only confirmed duplicates', async () => {
+  const fetchImpl = mockFetch((i, url, init) => {
+    const cookie = init.headers.Cookie || ''
+    if (cookie === 'sid=live-a' || cookie === 'sid=live-b') return ok({ uid: 77, balance: 0, group91: { remaining: 1 }, streak: { checked_today: false, current: 1, longest: 1, today_amount: 0.5, next_day: 2, next_amount: 0.6, ladder: [0.5, 0.6] } })
+    return fail(401, 'EXPIRED')
+  })
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: fakeLoginProvider(), now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=live-a' })
+  quiet(m)
+  m.addManualAccount('sid=expired-zero')
+  quiet(m)
+  m.addManualAccount('sid=live-b')
+  quiet(m)
+  assert.equal(m.publicState().accountCount, 3)
+  const st = await m.reconcileIdentities()
+  assert.equal(st.accountCount, 2, 'two live slots with same uid fold into one; expired stays')
+  assert.equal(st.accounts.filter((a) => a.uid === '77').length, 1)
+  m.destroy()
+})
