@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "apixd daily check-in",
-    "description": "Multi-account apixd daily reward automation with guided official sign-in, automatic account recognition, catch-up check-ins, and in-plugin generation, copy, reveal, and deletion of model API keys."
+    "description": "Multi-account apixd daily reward automation with an Accounts page (official sign-in, per-account and total points, CK export) and an API page (generate, copy, reveal, and delete model API keys)."
   }
 }

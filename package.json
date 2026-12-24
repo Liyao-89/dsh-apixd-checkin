@@ -1,7 +1,7 @@
 {
   "name": "dsh-apixd-checkin",
-  "version": "2.1.0",
-  "description": "apixd.top 多账号自动签到与 API 密钥生成：插件内直接登录并识别账号、定时补签，可通过官方接口生成、复制和管理模型 API 密钥。",
+  "version": "2.2.0",
+  "description": "apixd.top 多账号自动签到与 API 密钥生成：账号管理 / API 两个导航页，自动显示每个账号及所有账号总积分，可在插件内登录、导出 CK、生成和管理模型 API 密钥。",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",

@@ -717,3 +717,93 @@ test('API key management surfaces an expired login without leaking credentials',
   assert.match(grouped.error, /HTTP 500/)
   m.destroy()
 })
+
+test('points snapshot includes remaining model points and wallet balance, and every account exposes its own points', async () => {
+  const raw = (remaining, balance, checked, current) => ({
+    streak: { checked_today: checked, current, longest: current + 1, total: 10, today_amount: 0.6, next_day: current + 1, next_amount: 0.75, ladder: [0.5, 0.6, 0.75] },
+    group91: { active: true, group_id: 91, daily_cap: 5, remaining },
+    balance,
+    next_reset_at: '2026-12-24T16:00:00Z',
+  })
+  const fetchImpl = mockFetch((i, url, init) => {
+    const cookie = init.headers.Cookie || ''
+    if (cookie.includes('sid=alice')) return ok(raw(1352.6, 1, true, 2))
+    if (cookie.includes('sid=bob')) return ok(raw(800.25, 0.5, true, 1))
+    return fail(401, 'EXPIRED')
+  })
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'test' }, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=alice' })
+  quiet(m)
+  const alice = m.publicState().activeAccountId
+  m.addManualAccount('sid=bob')
+  quiet(m)
+  const bob = m.publicState().activeAccountId
+  let pub = m.publicState()
+  assert.equal(pub.accounts.length, 2)
+  assert.equal(pub.accounts[0].points, null, 'no points before the first refresh')
+
+  const all = await m.refreshAllPoints()
+  assert.equal(all.ok, true)
+  assert.equal(all.refreshed, 2)
+  pub = all.state
+  const a = pub.accounts.find((x) => x.id === alice)
+  const b = pub.accounts.find((x) => x.id === bob)
+  assert.equal(a.points, 1352600)
+  assert.equal(b.points, 800250)
+  assert.equal(a.walletBalance, 1)
+  assert.equal(b.walletBalance, 0.5)
+  assert.equal(a.snapshot.remainingPoints, 1352600)
+  assert.equal(b.snapshot.checkedToday, true)
+  assert.equal(b.lastDoneDate, '2026-12-24', 'points sync records an observed check-in for that account only')
+  assert.equal(a.snapshot.fetchedAt, BEIJING_0005)
+  assert.ok(!JSON.stringify(pub).includes('sid=alice'), 'points state must never expose cookies')
+  assert.ok(!JSON.stringify(pub).includes('sid=bob'))
+
+  // Sync is quiet: it does not spam the run log every minute.
+  const logsBefore = JSON.stringify(m.services.get(bob).state.logs)
+  await m.refreshAllPoints()
+  assert.equal(JSON.stringify(m.services.get(bob).state.logs), logsBefore)
+  m.destroy()
+})
+
+test('refreshAllPoints reports accounts whose session expired without failing the healthy ones', async () => {
+  const fetchImpl = mockFetch((i, url, init) => {
+    const cookie = init.headers.Cookie || ''
+    if (cookie.includes('sid=good')) return ok({ streak: { checked_today: true, current: 3 }, group91: { remaining: 2.5 }, balance: 0 })
+    return fail(401, 'EXPIRED')
+  })
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'test' }, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=good' })
+  quiet(m)
+  const good = m.publicState().activeAccountId
+  m.addManualAccount('sid=stale')
+  quiet(m)
+  const all = await m.refreshAllPoints()
+  assert.equal(all.ok, false)
+  assert.equal(all.refreshed, 1)
+  assert.equal(all.failed.length, 1)
+  assert.equal(all.state.accounts.find((x) => x.id === good).points, 2500)
+  const stale = m.services.get(all.state.accounts.find((x) => x.id !== good).id)
+  assert.equal(stale.state.lastError.kind, 'auth')
+  assert.equal(stale.publicState().nextRunAt, null)
+  m.destroy()
+})
+
+test('exportCookie returns only the requested account credential and requires a login', async () => {
+  const fetchImpl = mockFetch(successHandler)
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'test' }, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  const empty = m.exportCookie()
+  assert.equal(empty.ok, false)
+  m.updateSettings({ cookie: 'session=alice-secret; theme=dark' })
+  quiet(m)
+  const alice = m.publicState().activeAccountId
+  const exported = m.exportCookie()
+  assert.equal(exported.ok, true)
+  assert.equal(exported.cookie, 'session=alice-secret; theme=dark')
+  assert.equal(exported.label, 'apixd 账号 1')
+  // Exporting never logs or exposes the cookie in public state.
+  assert.ok(!JSON.stringify(m.publicState()).includes('alice-secret'))
+  m.disconnectActive(alice)
+  assert.equal(m.exportCookie(alice).ok, false)
+  m.destroy()
+})
