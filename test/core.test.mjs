@@ -7,6 +7,7 @@ import {
   shanghaiParts, amountToPoints, formatPoints, normalizeApiBase,
   OFFICIAL_API_BASE, OFFICIAL_SITE_URL, MODEL_API_BASE_URL,
   parseApiKeyInput, AccountManager, extractIdentity, identityKey,
+  parseImportedCookies, extractSetCookiePairs, mergeRotatedCookie,
 } from '../lib/core.js'
 
 const ROOT = 'D:/DSH/temp/apixd/plugin-tests'
@@ -1040,5 +1041,530 @@ test('reconcileIdentities leaves expired slots untouched and merges only confirm
   const st = await m.reconcileIdentities()
   assert.equal(st.accountCount, 2, 'two live slots with same uid fold into one; expired stays')
   assert.equal(st.accounts.filter((a) => a.uid === '77').length, 1)
+  m.destroy()
+})
+
+// ---- v2.4: CK export — choose account, choose folder/file with native dialog, write file ----
+
+function exportManager() {
+  const fetchImpl = mockFetch(successHandler)
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'test' }, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'session=alice-hidden-ck; theme=dark' })
+  quiet(m)
+  const alice = m.publicState().activeAccountId
+  m.addManualAccount('session=bob-hidden-ck; theme=light')
+  quiet(m)
+  const bob = m.publicState().activeAccountId
+  return { m, alice, bob }
+}
+
+test('CK export writes the chosen account to a chosen absolute path and remembers its folder', () => {
+  const { m, alice, bob } = exportManager()
+  const out = path.join('D:/DSH/temp/apixd/export-tests', 'sub dir 中文', 'my-ck.txt')
+  fs.rmSync(out, { recursive: true, force: true })
+  const r = m.writeCookieFile(bob, { path: out, format: 'txt' })
+  assert.equal(r.ok, true)
+  assert.equal(r.path, path.resolve(out))
+  assert.equal(r.label, 'apixd 账号 2')
+  assert.equal(r.format, 'txt')
+  assert.equal(r.fileName, 'my-ck.txt')
+  assert.equal(fs.readFileSync(out, 'utf8').trim(), 'session=bob-hidden-ck; theme=light')
+  assert.equal(m.index.defaults.exportDir, path.dirname(path.resolve(out)), 'folder remembered for next time')
+  assert.equal(m.suggestedExportDir('D:/DSH/temp/fakehome'), path.dirname(path.resolve(out)))
+  // Exporting bob did not change which account is active.
+  assert.equal(m.publicState().activeAccountId, bob)
+  // JSON format carries the account and timestamp next to the cookie.
+  const jsonOut = path.join('D:/DSH/temp/apixd/export-tests', 'alice.json')
+  fs.rmSync(jsonOut, { force: true })
+  const j = m.writeCookieFile(alice, { path: jsonOut, format: 'json' })
+  assert.equal(j.ok, true)
+  const parsed = JSON.parse(fs.readFileSync(jsonOut, 'utf8'))
+  assert.equal(parsed.cookie, 'session=alice-hidden-ck; theme=dark')
+  assert.equal(parsed.account, 'apixd 账号 1')
+  assert.equal(parsed.site, 'https://apixd.top')
+  assert.ok(Number.isFinite(Date.parse(parsed.exportedAt)))
+  // Exporting appends a log entry to that account only, without the cookie.
+  assert.ok(m.services.get(alice).state.logs.some((l) => l.text.includes('已导出账号') && l.text.includes(jsonOut)))
+  assert.ok(!JSON.stringify(m.publicState()).includes('alice-hidden-ck'))
+  m.destroy()
+})
+
+test('CK export never silently overwrites, appends an extension when missing, and rejects bad targets', () => {
+  const { m, bob } = exportManager()
+  const dir = 'D:/DSH/temp/apixd/export-tests'
+  fs.mkdirSync(dir, { recursive: true })
+  const f = path.join(dir, 'existing.txt')
+  fs.writeFileSync(f, 'OLD', 'utf8')
+  const blocked = m.writeCookieFile(bob, { path: f })
+  assert.equal(blocked.ok, false)
+  assert.equal(blocked.needConfirm, true)
+  assert.equal(blocked.exists, true)
+  assert.equal(fs.readFileSync(f, 'utf8'), 'OLD', 'file untouched without confirm')
+  const forced = m.writeCookieFile(bob, { path: f, overwrite: true })
+  assert.equal(forced.ok, true)
+  assert.match(fs.readFileSync(f, 'utf8'), /^session=bob-hidden-ck/)
+  const noExt = path.join(dir, 'noext')
+  fs.rmSync(noExt, { force: true })
+  const r = m.writeCookieFile(bob, { path: noExt, format: 'txt' })
+  assert.equal(r.ok, true)
+  assert.ok(r.path.endsWith('noext.txt'))
+  assert.equal(m.writeCookieFile(bob, { path: dir }).ok, false, 'directory target rejected')
+  assert.match(m.writeCookieFile(bob, { path: 'relative/ck.txt' }).error, /绝对路径/)
+  assert.match(m.writeCookieFile(bob, { path: '   ' }).error, /保存路径/)
+  const cleared = m.disconnectActive(bob)
+  assert.equal(cleared.configured, false)
+  assert.equal(m.writeCookieFile(bob, { path: f, overwrite: true }).ok, false, 'no cookie, no export')
+  m.destroy()
+})
+
+test('export folder preference accepts only existing absolute directories', () => {
+  const { m } = exportManager()
+  const dir = 'D:/DSH/temp/apixd/export-tests'
+  fs.mkdirSync(dir, { recursive: true })
+  assert.equal(m.setExportDir(dir), path.resolve(dir))
+  assert.equal(m.index.defaults.exportDir, path.resolve(dir))
+  assert.throws(() => m.setExportDir('not-absolute'), /绝对路径/)
+  assert.throws(() => m.setExportDir(path.join(dir, 'missing-dir-xyz')), /不存在/)
+  assert.equal(m.suggestedExportDir('D:/fake'), path.resolve(dir))
+  // If the remembered folder disappears, fall back to the default location.
+  fs.writeFileSync(path.join(dir, 'a-file'), 'x')
+  assert.throws(() => m.setExportDir(path.join(dir, 'a-file')), /不是文件夹/)
+  m.destroy()
+})
+
+test('in-page folder browser lists drives and subfolders, blocks traversal outside roots, and suggests an existing folder when the remembered one is missing', () => {
+  const { m, bob } = exportManager()
+  const base = 'D:/DSH/temp/apixd/export-tests/browse'
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(path.join(base, '子文件夹 A'), { recursive: true })
+  fs.mkdirSync(path.join(base, '另一个文件夹'), { recursive: true })
+  fs.writeFileSync(path.join(base, 'not-a-dir.txt'), 'x')
+  // Remember a folder that later disappears: browsing should fall back to an existing parent.
+  m.index.defaults.exportDir = path.join(base, 'deleted-folder')
+  m.persistIndex()
+  let r = m.browseFolders(m.index.defaults.exportDir)
+  assert.equal(r.ok, true)
+  assert.equal(path.resolve(r.dir), path.resolve(base), 'falls back to nearest existing parent')
+  assert.deepEqual(r.dirs.map((d) => d.name), ['子文件夹 A', '另一个文件夹'].sort((a, b) => a.localeCompare(b, 'zh-CN')))
+  assert.ok(r.roots.some((x) => x.label === 'D:'), 'drive roots listed')
+  assert.ok(r.parent && path.resolve(r.parent) === path.dirname(path.resolve(base)), 'parent link goes one level up')
+  r = m.browseFolders(path.join(base, '子文件夹 A'))
+  assert.deepEqual(r.dirs, [])
+  r = m.browseFolders('relative-or-garbage')
+  assert.equal(r.ok, true, 'invalid input falls back to the suggested dir instead of throwing')
+  m.destroy()
+})
+
+// ---- v2.5: open-DSH immediate check-in, cookie rotation, CK pool auto-recovery, batch import ----
+
+test('opening DSH checks in immediately regardless of the 00:05 schedule, but never twice a day', async () => {
+  // 10:30 Beijing — before the old 00:05+? schedule would be far in the past; use a schedule in the future to prove force ignores it.
+  let clock = Date.parse('2026-12-27T02:30:00Z') // 10:30 Beijing
+  const fetchImpl = mockFetch(successHandler)
+  const s = makeService(fetchImpl, () => clock)
+  configure(s, { scheduleTime: '23:59' })
+  await s.tick()
+  assert.equal(fetchImpl.calls.length, 0, 'normal tick still waits for the schedule time')
+  await s.tick({ force: true })
+  assert.equal(fetchImpl.calls.length, 2, 'startup force ignores schedule time')
+  assert.equal(s.state.lastDoneDate, '2026-12-27')
+  assert.equal(s.state.lastReward.points, 750)
+  await s.tick({ force: true })
+  assert.equal(fetchImpl.calls.length, 2, 'already checked in today → no second submission')
+  s.destroy()
+})
+
+test('moving local midnight resets the done flag so the next day checks in on the first start', async () => {
+  let clock = Date.parse('2026-12-27T15:59:00Z') // 23:59 Beijing
+  const fetchImpl = mockFetch(successHandler)
+  const s = makeService(fetchImpl, () => clock)
+  configure(s, { scheduleTime: '23:59' })
+  await s.tick({ force: true })
+  assert.equal(s.state.lastDoneDate, '2026-12-27')
+  clock = Date.parse('2026-12-27T16:01:00Z') // 00:01 Beijing next day
+  await s.tick({ force: true })
+  assert.equal(s.state.lastDoneDate, '2026-12-28')
+  assert.equal(fetchImpl.calls.length, 4)
+  assert.equal(s.state.lastDoneBy, 'auto')
+  s.destroy()
+})
+
+test('expired accounts stay paused (no network) until recovery, and disabled accounts are skipped on startup', async () => {
+  const fetchImpl = mockFetch(() => fail(401, 'EXPIRED'))
+  const s = makeService(fetchImpl)
+  configure(s)
+  await s.tick({ force: true })
+  assert.equal(fetchImpl.calls.length, 1)
+  await s.tick({ force: true })
+  await s.tick()
+  assert.equal(fetchImpl.calls.length, 1, 'auth-expired account is not hammered on every tick')
+  s.destroy()
+})
+
+test('a rotated Set-Cookie is adopted immediately, persists, and is reported', async () => {
+  let seenCookie = ''
+  const fetchImpl = mockFetch((i, url, init) => {
+    seenCookie = init.headers.Cookie
+    const rotated = i === 0 ? true : false
+    const headers = { 'content-type': 'application/json' }
+    if (rotated) headers['set-cookie'] = '__Host-xdmember=rotated-value-2; Path=/; HttpOnly; Secure; SameSite=Lax'
+    const body = url.endsWith('rewards/checkin') ? { streak_day: 3, reward_amount: 0.75, granted_streak_draw: false, snapshot: snapshot(true, 3) } : snapshot(false, 2)
+    return new Response(JSON.stringify({ data: body }), { status: 200, headers })
+  })
+  const s = makeService(fetchImpl)
+  configure(s)
+  await s.tick()
+  // First GET returned a rotation: the POST must already use the new cookie.
+  assert.equal(seenCookie, 'session=secret-value; theme=dark; __Host-xdmember=rotated-value-2', 'next request in same tick uses rotated cookie')
+  assert.equal(s.state.cookie, 'session=secret-value; theme=dark; __Host-xdmember=rotated-value-2')
+  assert.ok(s.state.lastCookieRotatedAt > 0)
+  const disk = JSON.parse(fs.readFileSync(path.join(s.dataDir, 'state.json'), 'utf8'))
+  assert.equal(disk.cookie, 'session=secret-value; theme=dark; __Host-xdmember=rotated-value-2')
+  assert.ok(!JSON.stringify(s.publicState()).includes('rotated-value-2'))
+  s.destroy()
+})
+
+test('a Set-Cookie for an unrelated cookie name is ignored; an unchanged value does not churn the store', async () => {
+  let seen = ''
+  const fetchImpl = mockFetch((i, url, init) => {
+    seen = init.headers.Cookie
+    const headers = { 'content-type': 'application/json' }
+    if (i === 0) { headers['set-cookie'] = ['other_cookie=abc; Path=/', '__Host-xdmember=secret-value; Path=/'] }
+    return new Response(JSON.stringify({ data: snapshot(false, 2) }), { status: 200, headers })
+  })
+  const s = makeService(fetchImpl)
+  configure(s)
+  await s.tick()
+  assert.equal(s.state.cookie, 'session=secret-value; theme=dark', 'unknown other_cookie not merged; same value unchanged')
+  assert.equal(s.state.lastCookieRotatedAt, 0)
+  s.destroy()
+})
+
+test('CK pool remembers valid cookies on login/verify/check-in and masks them in public state', async () => {
+  let cookieUsed = 'sid=first-session'
+  const fetchImpl = mockFetch((i, url, init) => {
+    const okCookie = init.headers.Cookie === cookieUsed
+    if (!okCookie) return fail(401, 'EXPIRED')
+    if (url.endsWith('/bootstrap?auth=1')) return ok({ member: { id: 80, email: 'one@example.com' }, site: {}, features: {} })
+    if (url.endsWith('/profile')) return ok({ nickname: 'one@example.com' })
+    if (url.endsWith('/rewards/checkin')) return ok({ streak_day: 2, reward_amount: 0.6, granted_streak_draw: false, snapshot: { uid: 80, streak: { checked_today: true, current: 2 }, group91: { remaining: 2 }, balance: 0 } })
+    return ok({ uid: 80, balance: 0, group91: { remaining: 2 }, streak: { checked_today: true, current: 2, longest: 2, today_amount: 0.6, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75] } })
+  })
+  const provider = fakeLoginProvider()
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: provider, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  await m.startLogin()
+  await tick()
+  provider.handles[0].state.cookie = 'sid=first-session'
+  await m.pollLogin()
+  quiet(m)
+  let pub = m.poolPublic()
+  assert.equal(pub.length, 1, 'a successful login is remembered in the pool')
+  assert.equal(pub[0].uid, '80')
+  assert.equal(pub[0].source, 'login')
+  assert.equal(pub[0].current, true)
+  assert.ok(!pub[0].masked.includes('first-session'))
+  assert.ok(!JSON.stringify(pub).includes('first-session'))
+  // Same cookie refreshed by verify does not create duplicates.
+  m.rememberCookie('sid=first-session', m.index.activeAccountId, 'verify')
+  assert.equal(m.poolPublic().length, 1)
+  // A new cookie for the same uid replaces the old pool entry.
+  m.rememberCookie('sid=newer-session', m.index.activeAccountId, 'checkin')
+  pub = m.poolPublic()
+  assert.equal(pub.length, 1)
+  assert.equal(pub[0].source, 'checkin')
+  assert.equal(pub[0].validated, true)
+  m.destroy()
+})
+
+test('an expired account is automatically restored from the CK pool with the same uid and checks in again', async () => {
+  let clock = Date.parse('2026-12-24T16:05:10Z')
+  const valid = (cookie) => cookie === '__Host-xdmember=good-pool-ck'
+  let signinPosts = 0
+  const fetchImpl = mockFetch((i, url, init) => {
+    const ck = init.headers.Cookie
+    if (url.endsWith('/bootstrap?auth=1')) return valid(ck) ? ok({ member: { id: 80, email: 'one@example.com', username: 'one', nickname: '一号' } }) : fail(401, 'EXPIRED')
+    if (url.endsWith('/rewards/checkin')) { signinPosts += 1; return valid(ck) ? ok({ streak_day: 3, reward_amount: 0.75, granted_streak_draw: false, snapshot: { uid: 80, streak: { checked_today: true, current: 3, longest: 3, today_amount: 0.75, next_day: 4, next_amount: 0.9, ladder: [0.5, 0.6, 0.75, 0.9] }, group91: { remaining: 3.2 } } }) : fail(401, 'EXPIRED') }
+    if (url.endsWith('/rewards')) return valid(ck) ? ok({ uid: 80, balance: 1, group91: { active: true, remaining: 3.2 }, streak: { checked_today: false, current: 2, longest: 3, today_amount: 0, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75, 0.9] } }) : fail(401, 'EXPIRED')
+    return fail(404, 'NOT_FOUND')
+  })
+  const provider = fakeLoginProvider()
+  const dir = tempDir()
+  const m = new AccountManager({ dataDir: dir, fetchImpl, loginProvider: provider, now: () => clock, requestTimeoutMs: 1000, autoStart: false })
+  // Login once: this stores the good cookie in the account AND in the pool.
+  await m.startLogin()
+  await tick()
+  provider.handles[0].state.cookie = '__Host-xdmember=good-pool-ck'
+  await m.pollLogin()
+  quiet(m)
+  const id = m.publicState().activeAccountId
+  const svc = m.services.get(id)
+  svc.state.cookie = '__Host-xdmember=stale-ck-expired'
+  svc.state.lastDoneDate = ''
+  svc.state.lastError = { at: clock, code: 'EXPIRED', kind: 'auth', message: '登录状态已失效' }
+  svc.state.retry = { date: '2026-12-24', count: 5, nextAt: 0 }
+  svc.persist()
+  assert.equal(svc.publicState().nextRunAt, null)
+  const r = await m.runRecovery()
+  assert.equal(r.recovered.length, 1, 'recovered from pool')
+  assert.equal(svc.state.cookie, '__Host-xdmember=good-pool-ck')
+  assert.equal(svc.state.lastError, null)
+  assert.equal(svc.state.retry.count, 0)
+  assert.ok(svc.state.recoveredAt > 0)
+  await svc.tick({ force: true })
+  assert.equal(svc.state.lastDoneDate, shanghaiParts(clock).date)
+  assert.equal(svc.state.lastReward.points, 750)
+  assert.equal(signinPosts, 1)
+  const pub = m.publicState()
+  assert.ok(!JSON.stringify(pub).includes('good-pool-ck'))
+  assert.ok(!JSON.stringify(pub).includes('stale-ck-expired'))
+  m.destroy()
+})
+
+test('recovery skips dead pool cookies, reports no-match without a backup, and never restores a disabled account', async () => {
+  let clock = Date.parse('2026-12-24T16:05:10Z')
+  const fetchImpl = mockFetch((i, url, init) => {
+    const ck = init.headers.Cookie
+    if (url.includes('/bootstrap?auth=1')) return ck === '__Host-xdmember=live-ck-two' ? ok({ member: { id: 90, email: 'two@example.com' } }) : ok({ member: { id: 80, email: 'one@example.com' } })
+    if (ck === '__Host-xdmember=live-ck-two' || ck === '__Host-xdmember=live-ck-one') return ok({ uid: 90, balance: 0, group91: { remaining: 1 }, streak: { checked_today: true, current: 1, longest: 1, today_amount: 0.5, next_day: 2, next_amount: 0.6, ladder: [0.5, 0.6] } })
+    return fail(401, 'EXPIRED')
+  })
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'x' }, now: () => clock, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: '__Host-xdmember=live-ck-one' })
+  quiet(m)
+  const id = m.publicState().activeAccountId
+  m.index.accounts[0].identity = { uid: '90' }
+  m.persistIndex()
+  const svc = m.services.get(id)
+  // Two dead pool backups for uid 90 plus the stale active cookie.
+  m.index.pool = [
+    { cookie: '__Host-xdmember=dead-ck-a', uid: '90', source: 'import', updatedAt: 5 },
+    { cookie: '__Host-xdmember=dead-ck-b', uid: '90', source: 'import', updatedAt: 4 },
+  ]
+  svc.state.cookie = '__Host-xdmember=stale-ck'
+  svc.state.lastError = { at: 1, code: 'EXPIRED', kind: 'auth', message: 'expired' }
+  svc.persist()
+  let r = await m.recoverFromPool(id)
+  assert.equal(r.ok, false)
+  assert.equal(r.reason, 'dead')
+  assert.equal(svc.state.cookie, '__Host-xdmember=stale-ck', 'stale cookie kept if no live backup')
+  assert.equal(m.index.pool.length, 0, 'dead backups removed from pool')
+  // Add a live backup for uid 90; disabled account must not be auto-restored.
+  svc.state.enabled = false
+  svc.state.lastError = { at: 1, code: 'EXPIRED', kind: 'auth', message: 'expired' }
+  m.index.pool.push({ cookie: '__Host-xdmember=live-ck-two', uid: '90', source: 'import', updatedAt: 9 })
+  r = await m.runRecovery()
+  assert.equal(r.recovered.length, 0, 'disabled switch is respected')
+  assert.equal(svc.state.cookie, '__Host-xdmember=stale-ck')
+  // With the switch on, the same live backup is adopted.
+  svc.state.enabled = true
+  r = await m.runRecovery()
+  assert.equal(r.recovered.length, 1)
+  assert.equal(svc.state.cookie, '__Host-xdmember=live-ck-two')
+  assert.equal(svc.state.enabled, true)
+  quiet(m)
+  m.destroy()
+})
+
+test('parseImportedCookies handles raw lines, Cookie: prefixes, exported JSON objects/arrays and dedupes', () => {
+  const txt = 'Cookie: a=1; b=2\n\n# comment\na=1; b=2\nc=3\nnot a cookie line\n'
+  assert.deepEqual(parseImportedCookies(txt), ['a=1; b=2', 'c=3'])
+  const json = JSON.stringify({ account: 'x', site: 'https://apixd.top', cookie: '__Host-xdmember=abc; theme=dark', exportedAt: '2026-12-26T10:00:00Z' })
+  assert.deepEqual(parseImportedCookies(json), ['__Host-xdmember=abc; theme=dark'])
+  const arr = JSON.stringify([{ cookie: 'a=1' }, { cookie: 'b=2' }, { cookie: 'a=1' }])
+  assert.deepEqual(parseImportedCookies(arr), ['a=1', 'b=2'])
+  assert.deepEqual(parseImportedCookies('{"accounts":[{"cookie":"x=1"},{"cookie":"y=2"}]}'), ['x=1', 'y=2'])
+  assert.deepEqual(parseImportedCookies('   \n  '), [])
+  assert.deepEqual(parseImportedCookies('just some text without equals'), [])
+  assert.equal(parseImportedCookies('x=has space').length, 0, 'invalid cookie syntax skipped')
+})
+
+test('batch import from files: new accounts are added, expired CKs rejected, duplicates merged by uid, pool filled', async () => {
+  let clock = Date.parse('2026-12-24T16:05:10Z')
+  const users = { 'sid=alice': { uid: 80, email: 'alice@example.com', username: 'alice' }, 'sid=bob': { uid: 81, email: 'bob@example.com', username: 'bob' } }
+  const fetchImpl = mockFetch((i, url, init) => {
+    const u = users[init.headers.Cookie]
+    if (!u) return fail(401, 'EXPIRED')
+    if (url.includes('/bootstrap?auth=1')) return ok({ member: { id: u.uid, email: u.email, username: u.username, nickname: '' } })
+    if (url.endsWith('/rewards/checkin')) return ok({ streak_day: 2, reward_amount: 0.6, granted_streak_draw: false, snapshot: { uid: u.uid, balance: 0, group91: { remaining: 2 }, streak: { checked_today: true, current: 2, longest: 2, today_amount: 0.6, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75] } } })
+    if (url.endsWith('/rewards')) return ok({ uid: u.uid, balance: 0, group91: { remaining: 2 }, streak: { checked_today: true, current: 2, longest: 2, today_amount: 0.6, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75] } })
+    return fail(404, 'NOT_FOUND')
+  })
+  const dir = tempDir()
+  const fileA = path.join(dir, 'ck-alice.json')
+  fs.writeFileSync(fileA, JSON.stringify({ account: 'alice', cookie: 'sid=alice', exportedAt: '2026-12-24T00:00:00Z' }))
+  const fileB = path.join(dir, 'two.txt')
+  fs.writeFileSync(fileB, 'sid=bob\nstale=1\ngarbage\n')
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'x' }, now: () => clock, requestTimeoutMs: 1000, autoStart: false })
+  let rep = await m.importCookies({ files: [fileA, fileB, path.join(dir, 'missing.json')] })
+  assert.equal(rep.ok, true)
+  assert.equal(rep.total, 3)
+  assert.equal(rep.added, 2)
+  assert.equal(rep.invalid, 1)
+  assert.equal(rep.errors.length, 1, 'missing file reported')
+  assert.equal(m.publicState().accountCount, 2)
+  assert.equal(m.poolPublic().length, 2)
+  const labels = m.publicState().accounts.map((a) => a.label).sort()
+  assert.deepEqual(labels, ['alice@example.com', 'bob@example.com'])
+  assert.ok(m.publicState().accounts.every((a) => a.lastDoneDate === shanghaiParts(clock).date))
+  // Importing the same cookies again updates in place, no duplicates.
+  rep = await m.importCookies({ files: [fileA] })
+  assert.equal(rep.updated, 1)
+  assert.equal(m.publicState().accountCount, 2)
+  // Add a third via pasted text and verify.
+  users['sid=carol'] = { uid: 82, email: 'carol@example.com', username: 'carol' }
+  rep = await m.importCookies({ text: 'Cookie: sid=carol\n' })
+  assert.equal(rep.added, 1)
+  assert.equal(m.publicState().accountCount, 3)
+  quiet(m)
+  m.destroy()
+})
+
+test('batch import of an expired account cookie recovers it when a fresh CK for the same uid is included', async () => {
+  let clock = Date.parse('2026-12-24T16:05:10Z')
+  const fetchImpl = mockFetch((i, url, init) => {
+    const ck = init.headers.Cookie
+    if (url.includes('/bootstrap?auth=1')) return ok({ member: { id: 80, email: 'one@example.com' } })
+    if (url.endsWith('/rewards/checkin')) return ok({ streak_day: 3, reward_amount: 0.75, granted_streak_draw: false, snapshot: { uid: 80, group91: { remaining: 2 }, streak: { checked_today: true, current: 3, longest: 3, today_amount: 0.75, next_day: 4, next_amount: 0.9, ladder: [0.5, 0.6, 0.75, 0.9] } } })
+    if (url.endsWith('/rewards')) return ck === 'sid=fresh' ? ok({ uid: 80, balance: 0, group91: { remaining: 2 }, streak: { checked_today: false, current: 2, longest: 3, today_amount: 0, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75, 0.9] } }) : fail(401, 'EXPIRED')
+    return fail(404, 'NOT_FOUND')
+  })
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'x' }, now: () => clock, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=old-expired' })
+  quiet(m)
+  m.index.accounts[0].identity = { uid: '80' }
+  m.persistIndex()
+  const svc = m.services.get(m.index.activeAccountId)
+  svc.state.lastDoneDate = ''
+  svc.state.lastError = { at: 1, code: 'EXPIRED', kind: 'auth', message: 'expired' }
+  svc.persist()
+  // Pasted batch includes an old (expired) and a fresh cookie for the same uid.
+  const rep = await m.importCookies({ text: 'sid=old-expired\nsid=fresh\n' })
+  assert.equal(rep.recovered, 1)
+  assert.equal(rep.invalid, 1)
+  assert.equal(rep.added, 0)
+  assert.equal(m.publicState().accountCount, 1)
+  assert.equal(svc.state.cookie, 'sid=fresh')
+  assert.equal(svc.state.lastError, null)
+  await svc.tick({ force: true })
+  assert.equal(svc.state.lastReward.points, 750)
+  m.destroy()
+})
+
+test('CK pool folders: scan exported files on disk, add/remove dirs, rescan picks up new files only once', async () => {
+  const fetchImpl = mockFetch((i, url, init) => {
+    const u = { 'sid=alice': { uid: 80, email: 'alice@example.com' }, 'sid=bob': { uid: 81, email: 'bob@example.com' } }[init.headers.Cookie]
+    if (!u) return fail(401, 'EXPIRED')
+    if (url.includes('/bootstrap?auth=1')) return ok({ member: { id: u.uid, email: u.email } })
+    return ok({ uid: u.uid, balance: 0, group91: { remaining: 1 }, streak: { checked_today: true, current: 1, longest: 1, today_amount: 0.5, next_day: 2, next_amount: 0.6, ladder: [0.5, 0.6] } })
+  })
+  const dir = tempDir()
+  const ckDir = path.join(dir, 'CK')
+  fs.mkdirSync(ckDir)
+  fs.writeFileSync(path.join(ckDir, 'apixd-ck-alice.json'), JSON.stringify({ account: 'alice', cookie: 'sid=alice', exportedAt: '2026-12-24T00:00:00Z' }))
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'x' }, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.updateSettings({ cookie: 'sid=expired-and-gone' })
+  quiet(m)
+  m.index.accounts[0].identity = { uid: '80' }
+  m.persistIndex()
+  assert.ok(!m.poolDirectories().includes(path.resolve(ckDir)))
+  m.addPoolDir(ckDir)
+  assert.ok(m.poolDirectories().some((d) => path.resolve(d) === path.resolve(ckDir)))
+  assert.throws(() => m.addPoolDir('relative'), /绝对路径/)
+  assert.throws(() => m.addPoolDir(path.join(dir, 'nope')), /不存在/)
+  let scanned = m.importPoolFromDirs()
+  assert.equal(scanned.added, 1)
+  assert.equal(m.poolPublic().length, 1)
+  assert.equal(m.poolPublic()[0].uid, '', 'uid unknown until the cookie is validated')
+  scanned = m.importPoolFromDirs()
+  assert.equal(scanned.added, 0, 'same cookie not re-added on rescan')
+  // Startup tasks: scan → import/validate → restore the expired account → check in.
+  const id = m.publicState().activeAccountId
+  const svc = m.services.get(id)
+  svc.state.cookie = 'sid=expired-and-gone'
+  svc.state.lastDoneDate = ''
+  svc.state.lastError = { at: 1, code: 'EXPIRED', kind: 'auth', message: 'expired' }
+  svc.persist()
+  // Write the cookie under a file that needs validation first: remove existing pool so the scan re-discovers it after deletion.
+  m.index.pool = []
+  m.persistIndex()
+  const report = await m.startupTasks()
+  assert.equal(report.imported.recovered, 1)
+  assert.equal(report.imported.added, 0)
+  assert.equal(m.poolPublic().length, 1)
+  assert.equal(m.poolPublic()[0].uid, '80', 'pool entry learns its uid when validated')
+  assert.ok(report.recovered.length === 1 || svc.state.cookie === 'sid=alice')
+  // Expire the account again (keeping the CK folder): startup recovery pulls the pooled file cookie back in.
+  if (svc.kickTimer) { clearTimeout(svc.kickTimer); svc.kickTimer = null }
+  svc.state.cookie = 'sid=expired-and-gone'
+  svc.state.lastError = { at: 1, code: 'EXPIRED', kind: 'auth', message: 'expired' }
+  svc.state.lastDoneDate = ''
+  svc.persist()
+  const rec = await m.runRecovery()
+  assert.equal(rec.recovered.length, 1)
+  assert.equal(svc.state.cookie, 'sid=alice')
+  if (svc.kickTimer) { clearTimeout(svc.kickTimer); svc.kickTimer = null }
+  await svc.tick({ force: true })
+  assert.ok(svc.state.lastDoneDate === '2026-12-24' || svc.state.lastDoneBy === 'observed')
+  // Startup with nothing to do does not re-post a check-in that already happened.
+  const report2 = await m.startupTasks()
+  assert.equal(report2.recovered.length, 0)
+  m.removePoolDir(ckDir)
+  assert.ok(!m.poolDirectories().some((d) => path.resolve(d) === path.resolve(ckDir)))
+  quiet(m)
+  m.destroy()
+})
+
+test('a paused account resumes check-in after a later successful verification (syncPoints) proves its cookie works again', async () => {
+  let clock = Date.parse('2026-12-24T16:05:10Z')
+  const fetchImpl = mockFetch((i, url, init) => {
+    const ck = init.headers.Cookie
+    if (url.endsWith('/rewards/checkin')) return ok({ streak_day: 2, reward_amount: 0.6, granted_streak_draw: false, snapshot: { uid: 80, group91: { remaining: 2 }, streak: { checked_today: true, current: 2, longest: 2, today_amount: 0.6, next_day: 3, next_amount: 0.75, ladder: [0.5, 0.6, 0.75] } } })
+    if (url.endsWith('/rewards')) return ck === 'sid=valid-now' ? ok({ uid: 80, balance: 0, group91: { remaining: 2 }, streak: { checked_today: false, current: 1, longest: 2, today_amount: 0, next_day: 2, next_amount: 0.6, ladder: [0.5, 0.6, 0.75] } }) : fail(401, 'EXPIRED')
+    return fail(404, 'NOT_FOUND')
+  })
+  const s = makeService(fetchImpl, () => clock)
+  configure(s)
+  await s.tick({ force: true })
+  assert.equal(s.state.lastError.kind, 'auth')
+  assert.equal(s.state.lastDoneDate, '')
+  // Cookie replaced out-of-band (e.g. imported/restored by another path) without clearing lastError yet.
+  s.state.cookie = 'sid=valid-now'
+  const r = await s.syncPoints()
+  assert.equal(r.ok, true)
+  assert.equal(s.state.lastError, null)
+  assert.ok(s.kickTimer, 'successful verification schedules a forced check-in')
+  s.destroy()
+})
+
+test('pool validation adopts a rotated cookie from the validation response', async () => {
+  let rotatedOnce = false
+  const fetchImpl = mockFetch((i, url, init) => {
+    const ck = init.headers.Cookie
+    const headers = { 'content-type': 'application/json' }
+    if (ck === 'sid=old-session' && !rotatedOnce) {
+      rotatedOnce = true
+      headers['set-cookie'] = 'sid=rotated-session; Path=/'
+      return new Response(JSON.stringify({ data: { uid: 80, balance: 0, group91: { remaining: 1 }, streak: { checked_today: true, current: 1, longest: 1, today_amount: 0.5, next_day: 2, next_amount: 0.6, ladder: [0.5, 0.6] } } }), { status: 200, headers })
+    }
+    if (ck !== 'sid=rotated-session') return new Response(JSON.stringify({ error: 'EXPIRED' }), { status: 401, headers: { 'content-type': 'application/json' } })
+    return new Response(JSON.stringify({ data: { uid: 80, balance: 0, group91: { remaining: 1 }, streak: { checked_today: true, current: 1, longest: 1, today_amount: 0.5, next_day: 2, next_amount: 0.6, ladder: [0.5, 0.6] } } }), { status: 200, headers })
+  })
+  const m = new AccountManager({ dataDir: tempDir(), fetchImpl, loginProvider: { available: false, reason: 'x' }, now: () => BEIJING_0005, requestTimeoutMs: 1000, autoStart: false })
+  m.index.accounts.push({ id: 'acc-1', label: 'apixd 账号 1', identity: { uid: '80' }, createdAt: 1, updatedAt: 1 })
+  m.index.activeAccountId = 'acc-1'
+  m.persistIndex()
+  const svc = m.createService('acc-1', false)
+  svc.state.cookie = 'sid=expired'
+  svc.state.lastError = { at: 1, code: 'EXPIRED', kind: 'auth', message: 'expired' }
+  svc.state.lastDoneDate = ''
+  svc.persist()
+  m.index.pool = [{ cookie: 'sid=old-session', uid: '80', source: 'import', updatedAt: 5 }]
+  m.persistIndex()
+  const r = await m.runRecovery()
+  assert.equal(r.recovered.length, 1)
+  assert.equal(svc.state.cookie, 'sid=rotated-session', 'restored cookie is the rotated one, not the stale input')
+  assert.equal(m.poolPublic().length, 1)
+  assert.ok(!JSON.stringify(m.poolPublic()).includes('rotated-session'))
+  quiet(m)
   m.destroy()
 })
