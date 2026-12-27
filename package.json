@@ -1,7 +1,7 @@
 {
   "name": "dsh-apixd-checkin",
-  "version": "2.5.0",
-  "description": "apixd.top 多账号自动签到与 API 密钥生成：打开 DSH 即自动签到今天未签到的账号，掉线时自动用 CK 备份池恢复；支持批量导入账号（粘贴/多文件/文件夹）、导出 CK 可自选保存位置与格式，以及账号管理与 API 密钥管理。",
+  "version": "2.6.0",
+  "description": "apixd.top 多账号自动签到与 API 密钥生成：打开 DSH 即自动签到、掉线自动从 CK 备份池恢复；支持批量导入账号（粘贴/多文件/文件夹）与批量导出 CK（勾选账号、合集或每账号单独文件、自选文件夹与格式），单个导出、API 密钥管理。",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",

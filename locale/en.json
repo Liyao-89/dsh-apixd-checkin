@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "apixd daily check-in",
-    "description": "Multi-account apixd daily check-in: checks in immediately when DSH opens; adopts rotated cookies and auto-recovers expired accounts from the CK backup pool by uid; batch import accounts from pasted cookies or CK files/folders; export CK to any chosen folder; manage model API keys."
+    "description": "Multi-account apixd daily check-in: checks in immediately when DSH opens, adopts rotated cookies, auto-recovers expired accounts from the CK backup pool; batch import and batch export CK files (pick accounts, one combined file or one per account, chosen folder and format); manage model API keys."
   }
 }

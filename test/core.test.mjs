@@ -1568,3 +1568,135 @@ test('pool validation adopts a rotated cookie from the validation response', asy
   quiet(m)
   m.destroy()
 })
+
+// ---- v2.6: batch export CK (combined / one file per account), in-page file browser for import ----
+
+test('batch export: combined TXT and JSON hold every selected account and only those', () => {
+  const { m, alice, bob } = exportManager()
+  // Add a third account with a distinctive label to select by id.
+  m.addManualAccount('session=carol-hidden-ck')
+  quiet(m)
+  const carol = m.publicState().activeAccountId
+  const dir = 'D:/DSH/temp/apixd/export-tests/batch-a'
+  fs.rmSync(dir, { recursive: true, force: true })
+  // Select alice + bob only (not carol, which is the active one).
+  let r = m.exportCookiesBatch([alice, bob], { dir, format: 'txt', layout: 'combined' })
+  assert.equal(r.ok, true)
+  assert.equal(r.layout, 'combined')
+  assert.equal(r.format, 'txt')
+  assert.equal(r.files.length, 1)
+  assert.equal(r.accounts.length, 2)
+  assert.equal(r.dir, path.resolve(dir))
+  assert.equal(fs.readdirSync(dir).length, 1)
+  const name = r.files[0].name
+  assert.match(name, /^apixd-ck-all-\d{8}-\d{6}\.txt$/)
+  const text = fs.readFileSync(r.files[0].path, 'utf8')
+  assert.ok(text.includes('# apixd 账号 1\r\nsession=alice-hidden-ck; theme=dark'))
+  assert.ok(text.includes('# apixd 账号 2\r\nsession=bob-hidden-ck; theme=light'))
+  assert.ok(!text.includes('carol-hidden-ck'), 'unselected account is not exported')
+  // The combined TXT must be re-importable by the batch import parser.
+  assert.deepEqual(parseImportedCookies(text), ['session=alice-hidden-ck; theme=dark', 'session=bob-hidden-ck; theme=light'])
+  // Combined JSON: an array that the import parser also understands.
+  const out = m.exportCookiesBatch([bob, carol], { dir, format: 'json', layout: 'combined' })
+  assert.equal(out.ok, true)
+  const parsed = JSON.parse(fs.readFileSync(out.files[0].path, 'utf8'))
+  assert.ok(Array.isArray(parsed))
+  assert.equal(parsed.length, 2)
+  assert.equal(parsed[1].cookie, 'session=carol-hidden-ck')
+  assert.deepEqual(parsed.map((x) => x.account), ['apixd 账号 2', 'apixd 账号 3'])
+  assert.ok(parsed.every((x) => x.site === 'https://apixd.top' && Number.isFinite(Date.parse(x.exportedAt))))
+  assert.deepEqual(parseImportedCookies(JSON.stringify(parsed)), ['session=bob-hidden-ck; theme=light', 'session=carol-hidden-ck'])
+  // Default folder remembered as the batch destination.
+  assert.equal(m.index.defaults.exportDir, path.resolve(dir))
+  // Logs mention the export but never the cookie value.
+  assert.ok(!JSON.stringify(m.publicState()).includes('carol-hidden-ck'))
+  m.destroy()
+})
+
+test('batch export: one file per account with safe unique names; existing files require confirmation', () => {
+  const { m, alice, bob } = exportManager()
+  // Two accounts with the same label would collide in separate mode; make one dup label.
+  m.addManualAccount('session=alice-two-hidden-ck')
+  quiet(m)
+  const third = m.publicState().activeAccountId
+  m.index.accounts.find((a) => a.id === third).label = 'apixd 账号 1'
+  m.persistIndex()
+  const dir = 'D:/DSH/temp/apixd/export-tests/batch-b'
+  fs.rmSync(dir, { recursive: true, force: true })
+  let r = m.exportCookiesBatch([alice, bob, third], { dir, format: 'txt', layout: 'separate' })
+  assert.equal(r.ok, true)
+  assert.equal(r.layout, 'separate')
+  assert.equal(r.files.length, 3)
+  assert.deepEqual(r.files.map((f) => f.name), ['apixd-ck-apixd 账号 1.txt', 'apixd-ck-apixd 账号 2.txt', 'apixd-ck-apixd 账号 1-2.txt'], 'duplicate names get a numeric suffix')
+  assert.equal(fs.readFileSync(path.join(dir, 'apixd-ck-apixd 账号 2.txt'), 'utf8').trim(), 'session=bob-hidden-ck; theme=light')
+  assert.equal(fs.readFileSync(path.join(dir, 'apixd-ck-apixd 账号 1.txt'), 'utf8').trim(), 'session=alice-hidden-ck; theme=dark')
+  assert.equal(fs.readFileSync(path.join(dir, 'apixd-ck-apixd 账号 1-2.txt'), 'utf8').trim(), 'session=alice-two-hidden-ck')
+  assert.equal(r.files[0].accounts.length, 1)
+  // A single conflicting file blocks the whole batch and changes nothing on disk without confirm.
+  fs.rmSync(path.join(dir, 'apixd-ck-apixd 账号 2.txt'))
+  fs.writeFileSync(path.join(dir, 'apixd-ck-apixd 账号 1.txt'), 'OLD', 'utf8')
+  r = m.exportCookiesBatch([bob, alice], { dir, format: 'txt', layout: 'separate' })
+  assert.equal(r.ok, false)
+  assert.equal(r.needConfirm, true)
+  assert.equal(r.conflicts.length, 1)
+  assert.match(r.conflicts[0], /apixd 账号 1\.txt$/)
+  assert.equal(fs.readFileSync(path.join(dir, 'apixd-ck-apixd 账号 1.txt'), 'utf8'), 'OLD', 'existing file untouched and other files not half-written')
+  assert.equal(fs.existsSync(path.join(dir, 'apixd-ck-apixd 账号 2.txt')), false, 'non-conflicting file in the rejected batch was not written either')
+  r = m.exportCookiesBatch([bob, alice], { dir, format: 'txt', layout: 'separate', overwrite: true })
+  assert.equal(r.ok, true)
+  assert.equal(fs.readFileSync(path.join(dir, 'apixd-ck-apixd 账号 1.txt'), 'utf8').trim(), 'session=alice-hidden-ck; theme=dark')
+  // JSON separate files.
+  const jdir = dir + '-json'
+  fs.rmSync(jdir, { recursive: true, force: true })
+  const jr = m.exportCookiesBatch([bob], { dir: jdir, format: 'json', layout: 'separate' })
+  assert.equal(jr.ok, true)
+  assert.equal(jr.files[0].name, 'apixd-ck-apixd 账号 2.json')
+  const obj = JSON.parse(fs.readFileSync(jr.files[0].path, 'utf8'))
+  assert.equal(obj.length, 1, 'single-account JSON stays an array so import is uniform')
+  assert.equal(obj[0].cookie, 'session=bob-hidden-ck; theme=light')
+  assert.ok(fs.statSync(path.dirname(jr.files[0].path)).isDirectory(), 'missing destination folder is created')
+  m.destroy()
+})
+
+test('batch export handles no cookie accounts, empty selection and invalid folder', () => {
+  const { m, alice, bob } = exportManager()
+  const cleared = m.disconnectActive(bob)
+  assert.equal(cleared.configured, false)
+  const dir = 'D:/DSH/temp/apixd/export-tests/batch-c'
+  fs.rmSync(dir, { recursive: true, force: true })
+  let r = m.exportCookiesBatch([], { dir })
+  assert.equal(r.ok, false)
+  assert.match(r.error, /至少选择一个账号/)
+  r = m.exportCookiesBatch([bob], { dir })
+  assert.equal(r.ok, false, 'account without cookie cannot be exported')
+  assert.equal(fs.existsSync(dir), false, 'nothing created when there is nothing to export')
+  r = m.exportCookiesBatch([alice, bob], { dir, format: 'txt', layout: 'separate' })
+  assert.equal(r.ok, true)
+  assert.deepEqual(r.invalid.map((x) => x.label), ['apixd 账号 2'])
+  assert.deepEqual(r.accounts.map((x) => x.label), ['apixd 账号 1'])
+  assert.equal(r.files.length, 1)
+  assert.equal(m.exportCookiesBatch([alice], { dir: 'relative/dir' }).ok, false)
+  const file = path.join(dir, 'afile.txt')
+  fs.writeFileSync(file, 'x')
+  assert.equal(m.exportCookiesBatch([alice], { dir: file }).ok, false, 'file target rejected')
+  m.destroy()
+})
+
+test('in-page file browser lists files with sizes and flags CK candidates, plus folders and drives', () => {
+  const { m } = exportManager()
+  const base = 'D:/DSH/temp/apixd/export-tests/browse-files'
+  fs.rmSync(base, { recursive: true, force: true })
+  fs.mkdirSync(path.join(base, 'sub'), { recursive: true })
+  fs.writeFileSync(path.join(base, 'a.json'), '{"cookie":"x=1"}')
+  fs.writeFileSync(path.join(base, 'b.txt'), 'x=2')
+  fs.writeFileSync(path.join(base, 'c.png'), 'png')
+  const r = m.browseFiles(base)
+  assert.equal(r.ok, true)
+  assert.equal(path.resolve(r.dir), path.resolve(base))
+  assert.deepEqual(r.dirs.map((d) => d.name), ['sub'])
+  assert.deepEqual(r.files.map((f) => f.name), ['a.json', 'b.txt', 'c.png'], 'CK files first, others after')
+  assert.deepEqual(r.files.map((f) => f.ck), [true, true, false])
+  assert.equal(r.files[0].size, 16)
+  assert.ok(r.roots.some((x) => x.label === 'D:'))
+  m.destroy()
+})
